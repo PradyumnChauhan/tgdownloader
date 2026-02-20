@@ -1,0 +1,288 @@
+#!/usr/bin/env python
+
+# MIT License
+#
+# Copyright (c) 2025 David256
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+# pylint: disable=unused-import
+try:
+    import readline
+except ModuleNotFoundError:
+    # readline is not available on Windows
+    pass
+
+import os
+import random
+import asyncio
+from dataclasses import dataclass
+from typing import Optional, Coroutine, cast
+import argparse
+
+from rcdtool.rcdtool import RCD
+
+import rcdtool.utils as utils
+from rcdtool.log import logger
+
+
+@dataclass
+class Arguments:
+    """Arguments."""
+    config_filename: str
+    channel_id: Optional[str]
+    message_id: Optional[str]
+    output_filename: Optional[str]
+    link: Optional[str]
+    infer_extension: Optional[bool]
+    detailed_name: Optional[bool]
+    dry_mode: Optional[bool]
+    discussion_message_id: Optional[str]
+    ultra_fast: Optional[bool]
+
+
+def get_args():
+    """Parser the CLI arguments and return a Namespace object.
+
+    Returns:
+        Namespace: Parsed CLI arguments.
+    """
+    parser = argparse.ArgumentParser(
+        prog='rcdtool',
+        description=(
+            'Script that uses the Telegram API to download any media by '
+            'private message link of channel where you are member'
+        )
+    )
+
+    parser.add_argument('--link',
+                        nargs='?',
+                        dest='link',
+                        const="",
+                        default=None,
+                        help='Take IDs from a message link. The message id section of the link can be in the same format as described for -M below')
+    parser.add_argument('-c',
+                        '--config',
+                        nargs='?',
+                        dest='config_filename',
+                        default='config.ini',
+                        help='The config filename')
+    parser.add_argument('-C',
+                        '--channel-id',
+                        nargs='?',
+                        dest='channel_id',
+                        help='The channel ID or username')
+    parser.add_argument('-M',
+                        '--message-id',
+                        nargs='?',
+                        dest='message_id',
+                        help='The message ID. This value can be a comma-separated list, or a range of values separated by ".."')
+    parser.add_argument('-DM',
+                        '--discussion-message-id',
+                        nargs='?',
+                        dest='discussion_message_id',
+                        help='The discussion message ID. If you want to find a message in a discussion channel from a post in a channel. Do not use this with multiple target of channels lol')
+    parser.add_argument('-O',
+                        '--output',
+                        nargs='?',
+                        dest='output_filename',
+                        help='The output filename')
+    parser.add_argument('--infer-extension',
+                        dest='infer_extension',
+                        action='store_true',
+                        default=False,
+                        help='Infer extension and rename the output file')
+    parser.add_argument('--detailed-name',
+                        dest='detailed_name',
+                        action='store_true',
+                        default=False,
+                        help='Rename the file with the channel and message ids')
+    parser.add_argument('--dry-run',
+                        dest='dry_mode',
+                        action='store_true',
+                        default=False,
+                        help='Active the dry mode')
+    parser.add_argument('--ultra-fast',
+                        dest='ultra_fast',
+                        action='store_true',
+                        default=False,
+                        help='Use ultra-fast download mode (2MB chunks + 8 streams = 40-100+ Mbps)')
+    return cast(Arguments, parser.parse_args())
+
+
+def generate_unique_filename(
+        filepath: str,
+        is_detailed: bool,
+        detail: Optional[str]
+        ) -> str:
+    """Generate a new filename based the config. If the filename exists, add a new counter in the name.
+
+    Args:
+        filepath (str): The file path.
+        is_detailed (bool): Active the detailed filename.
+        detail (Optional[str]): The extra data. If it is None, a random number will be used.
+
+    Returns:
+        str: The new filename.
+    """
+    directory, filename = os.path.split(filepath)
+    name, ext = os.path.splitext(filename)
+
+    if is_detailed:
+        name += f'-{detail or random.randint(1000, 9999)}'
+
+    new_filepath = os.path.join(directory, name + ext)
+    counter = 1
+
+    while os.path.exists(new_filepath):
+        new_filepath = os.path.join(directory, f"{name}-{counter}{ext}")
+        counter += 1
+
+    return new_filepath
+
+
+def main():
+    """
+    The main method.
+    """
+    args = get_args()
+
+    rcd_tool = RCD(args.config_filename, dry_mode=args.dry_mode)
+
+    raw_targets: list[tuple[str, str]] = []
+
+    if args.link is None:
+        channel_id = args.channel_id or input('Channel ID: ')
+
+        message_id_input = args.message_id or input('Message ID: ')
+        range_message_id = utils.parse_ranges(message_id_input)
+
+        for (start, end) in range_message_id:
+            logger.debug('range(%s, %s)', start, end)
+            for current_message_id in range(start, end + 1):
+                raw_targets.append((channel_id, current_message_id))
+        logger.debug('target: %s', raw_targets)
+    else:
+        links: list[str] = []
+
+        links = (
+            [input('Message link: ')]
+            if not args.link
+            else [link.strip() for link in args.link.split(';')]
+        )
+        
+        for link in links:
+            logger.debug('current link: %s', link)
+            channel_id, message_id = link.split('/')[-2:]
+            logger.debug('current message_id options: %s', message_id)
+            message_id_list: list[str] = []
+            range_message_id = utils.parse_ranges(message_id)
+
+            for (start, end) in range_message_id:
+                logger.debug('range(%s, %s)', start, end)
+                for current_message_id in range(start, end + 1):
+                    raw_targets.append((channel_id, current_message_id))
+            logger.debug('target: %s', raw_targets)
+
+    output_filename: Optional[str] = args.output_filename
+
+    coros: list[Coroutine[None, None, Optional[str]]] = []
+
+    # Check if output is a directory path
+    is_output_dir = False
+    if output_filename:
+        # Check if it ends with / or \ (directory indicator)
+        if output_filename.endswith('/') or output_filename.endswith('\\'):
+            is_output_dir = True
+            # Create directory if it doesn't exist
+            os.makedirs(output_filename, exist_ok=True)
+        # Also check if it's an existing directory
+        elif os.path.isdir(output_filename):
+            is_output_dir = True
+
+    for channel_id, message_id in raw_targets:
+        updated_channel_id = utils.parse_channel_id(channel_id)
+        updated_message_id = utils.parse_message_id(message_id)
+        logger.debug('downloading from %s:%s', channel_id,message_id)
+
+        # Get the output filename
+        if output_filename is None:
+            # Use file-channel_id-message_id as base filename when not specified
+            base_filename = f'file-{channel_id}-{message_id}.mp4'
+            final_output_filename = base_filename
+        elif is_output_dir:
+            # It's a directory, generate filename inside it using message identifiers
+            base_filename = f'file-{channel_id}-{message_id}.mp4'
+            final_output_filename = os.path.join(output_filename, base_filename)
+        else:
+            # It's a file path, use as-is
+            final_output_filename = output_filename
+        
+        # Apply detailed naming if requested
+        final_output_filename = generate_unique_filename(
+            final_output_filename,
+            args.detailed_name,
+            f'{channel_id}-{message_id}',
+        )
+        logger.debug('output filename: %s', final_output_filename)
+
+        # Use ultra-fast mode if requested
+        # Enable infer_extension by default to add proper media extensions
+        infer_ext = args.infer_extension if args.infer_extension is not None else True
+        if args.ultra_fast:
+            coro = rcd_tool.download_media_ultra_fast(
+                channel_id=updated_channel_id,
+                message_id=updated_message_id,
+                output_filename=final_output_filename,
+                infer_extension=infer_ext,
+            )
+        else:
+            coro = rcd_tool.download_media(
+                channel_id=updated_channel_id,
+                message_id=updated_message_id,
+                output_filename=final_output_filename,
+                infer_extension=infer_ext,
+                discussion_message_id=utils.parse_message_id(args.discussion_message_id),
+            )
+        coros.append(coro)
+
+    # Download all files in parallel
+    logger.info('Starting bulk download: %d files', len(raw_targets))
+    if args.ultra_fast:
+        logger.info('Using ULTRA-FAST mode (40-100+ Mbps)')
+    
+    tasks = [
+        asyncio.ensure_future(coro)
+        for coro in coros
+    ]
+    logger.debug('%d tasks', len(tasks))
+    files = rcd_tool.client.loop.run_until_complete(asyncio.gather(*tasks))
+    logger.debug('files: %s', files)
+    
+    # Print results
+    successful = 0
+    failed = 0
+    for file in files:
+        if file:
+            print(file)
+            successful += 1
+        else:
+            failed += 1
+    
+    logger.info('Download complete: %d successful, %d failed', successful, failed)
